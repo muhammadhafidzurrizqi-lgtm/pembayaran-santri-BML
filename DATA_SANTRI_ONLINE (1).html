@@ -1,0 +1,1971 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kasir Santri — Bahrul Maghfiroh Lajuk</title>
+<link href="https://fonts.googleapis.com/css2?family=Amiri:ital,wght@0,400;0,700;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+<!-- Firebase SDK -->
+<script type="module">
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import { getFirestore, collection, doc, setDoc, getDoc, getDocs, onSnapshot, deleteDoc, updateDoc }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
+
+// ============================================================
+// 🔧 KONFIGURASI FIREBASE — GANTI DENGAN MILIKMU
+// Cara mendapatkan config:
+// 1. Buka https://console.firebase.google.com
+// 2. Buat project baru (misal: "kasir-bml")
+// 3. Klik ikon Web (</>), daftarkan app
+// 4. Salin firebaseConfig di bawah ini
+// 5. Di Firebase console → Firestore Database → Create database (mode: test)
+// 6. Di Authentication → Sign-in method → Google → Enable
+// ============================================================
+const firebaseConfig = {
+  apiKey:            "AIzaSyBU_Eh_Zmc-1H2GTT-htpRkYqvI4tNlgZ0",
+  authDomain:        "pembayaran-santri-bml.firebaseapp.com",
+  projectId:         "pembayaran-santri-bml",
+  storageBucket:     "pembayaran-santri-bml.firebasestorage.app",
+  messagingSenderId: "358430089905",
+  appId:             "1:358430089905:web:75e4eeeca432ba69877890"
+};
+
+// ============================================================
+// EMAIL BENDAHARA yang diizinkan untuk edit/tambah/hapus
+// Ganti dengan email Google akun bendahara
+// ============================================================
+const BENDAHARA_EMAILS = [
+  "ppbahrulmaghfiroh.im@gmail.com"
+];
+
+// ============================================================
+// INISIALISASI
+// ============================================================
+const app  = initializeApp(firebaseConfig);
+const db   = getFirestore(app);
+const auth = getAuth(app);
+const provider = new GoogleAuthProvider();
+
+// State global
+window._fireDb     = db;
+window._auth       = auth;
+window._provider   = provider;
+window._isBendahara = false;
+window._currentUser = null;
+window._santriData = []; // cache lokal
+
+// ============================================================
+// AUTH STATE
+// ============================================================
+onAuthStateChanged(auth, user => {
+  window._currentUser = user;
+  if (user) {
+    window._isBendahara = BENDAHARA_EMAILS.includes(user.email.toLowerCase());
+    document.getElementById('authBtn').innerHTML =
+      `<span style="font-size:0.78rem;opacity:0.8">👋 ${user.displayName?.split(' ')[0] || 'Pengguna'}</span>
+       <button class="btn btn-abu btn-sm" onclick="window._logOut()">Keluar</button>`;
+    if (window._isBendahara) {
+      document.getElementById('authBtn').innerHTML =
+        `<span style="font-size:0.78rem;background:#c9a227;color:#fff;border-radius:6px;padding:2px 8px;font-weight:700">🔑 Bendahara</span>
+         <span style="font-size:0.75rem;opacity:0.8;margin-left:4px">${user.displayName?.split(' ')[0]}</span>
+         <button class="btn btn-abu btn-sm" onclick="window._logOut()">Keluar</button>`;
+    }
+  } else {
+    window._isBendahara = false;
+    document.getElementById('authBtn').innerHTML =
+      `<button class="btn btn-emas btn-sm" onclick="window._logIn()">🔑 Login Bendahara</button>`;
+  }
+  applyBendaharaUI();
+  renderSantriList();
+});
+
+window._logIn = async () => {
+  try {
+    await signInWithPopup(auth, provider);
+  } catch(e) {
+    showToast('❗ Gagal login: ' + e.message);
+  }
+};
+
+window._logOut = async () => {
+  await signOut(auth);
+  showToast('👋 Berhasil keluar');
+};
+
+// ============================================================
+// REALTIME LISTENER — data selalu sync otomatis
+// ============================================================
+const santriCol = collection(db, 'santri');
+
+onSnapshot(santriCol, snapshot => {
+  window._santriData = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+  renderSantriList();
+  // Jika ada santri yang sedang dibuka, refresh detailnya
+  if (selectedId) {
+    const s = window._santriData.find(x => x.id === selectedId);
+    if (s) renderDetail(s);
+  }
+  renderDashboard();
+});
+
+// ============================================================
+// CRUD FIRESTORE
+// ============================================================
+window._saveSantriToCloud = async (santri) => {
+  const { id, ...data } = santri;
+  await setDoc(doc(db, 'santri', id), data);
+};
+
+window._deleteSantriFromCloud = async (id) => {
+  await deleteDoc(doc(db, 'santri', id));
+};
+
+window._updateSantriInCloud = async (santri) => {
+  const { id, ...data } = santri;
+  await updateDoc(doc(db, 'santri', id), data);
+};
+
+// Import data lama dari localStorage (jalankan sekali jika ada)
+window._importFromLocalStorage = async () => {
+  const STORE_KEY = 'bml_santri_v2';
+  const raw = localStorage.getItem(STORE_KEY);
+  if (!raw) { showToast('Tidak ada data localStorage ditemukan'); return; }
+  const local = JSON.parse(raw);
+  if (!local.santri || local.santri.length === 0) { showToast('Data localStorage kosong'); return; }
+  let count = 0;
+  for (const s of local.santri) {
+    const { id, ...data } = s;
+    await setDoc(doc(db, 'santri', id || uid()), data);
+    count++;
+  }
+  showToast(`✅ ${count} santri berhasil diimpor ke cloud!`);
+};
+
+console.log('Firebase initialized. Menunggu data...');
+</script>
+
+<style>
+  :root {
+    --hijau: #1a5c3a;
+    --hijau-mid: #236b44;
+    --hijau-light: #2d8a57;
+    --emas: #c9a227;
+    --emas-light: #e2bc4e;
+    --krem: #f9f4e8;
+    --krem-dark: #efe6d0;
+    --putih: #ffffff;
+    --teks: #1a1a1a;
+    --teks-sub: #5a5a5a;
+    --border: #d4c9a8;
+    --merah: #c0392b;
+    --biru: #2471a3;
+    --shadow: 0 4px 20px rgba(26,92,58,0.13);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: 'Plus Jakarta Sans', sans-serif;
+    background: var(--krem);
+    color: var(--teks);
+    min-height: 100vh;
+  }
+
+  /* ===== HEADER ===== */
+  header {
+    background: linear-gradient(135deg, var(--hijau) 0%, var(--hijau-mid) 60%, var(--hijau-light) 100%);
+    color: white;
+    padding: 0;
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    box-shadow: 0 2px 16px rgba(0,0,0,0.25);
+  }
+  .header-inner {
+    max-width: 1300px;
+    margin: 0 auto;
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .logo-circle {
+    width: 48px; height: 48px;
+    background: var(--emas);
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 22px;
+    flex-shrink: 0;
+    border: 2px solid var(--emas-light);
+    box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+  }
+  .header-title h1 {
+    font-family: 'Amiri', serif;
+    font-size: 1.25rem;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+  .header-title p {
+    font-size: 0.7rem;
+    opacity: 0.8;
+    letter-spacing: 0.03em;
+  }
+  .header-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .header-date {
+    text-align: right;
+    font-size: 0.72rem;
+    opacity: 0.85;
+    line-height: 1.5;
+  }
+  #authBtn {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .sync-indicator {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.68rem;
+    background: rgba(255,255,255,0.15);
+    padding: 4px 9px;
+    border-radius: 20px;
+  }
+  .sync-dot {
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    background: #4ade80;
+    animation: pulse 2s infinite;
+  }
+  @keyframes pulse {
+    0%,100% { opacity:1; }
+    50% { opacity: 0.4; }
+  }
+
+  /* ===== NAV TABS (main pages) ===== */
+  .main-nav {
+    background: var(--hijau-mid);
+    border-bottom: 2px solid var(--emas);
+  }
+  .main-nav-inner {
+    max-width: 1300px;
+    margin: 0 auto;
+    display: flex;
+    gap: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .main-nav-inner::-webkit-scrollbar { display: none; }
+  .nav-btn {
+    border: none;
+    background: none;
+    color: rgba(255,255,255,0.7);
+    padding: 10px 20px;
+    font-family: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    border-bottom: 3px solid transparent;
+    margin-bottom: -2px;
+    white-space: nowrap;
+    transition: all 0.15s;
+  }
+  .nav-btn:hover { color: white; }
+  .nav-btn.active { color: var(--emas-light); border-bottom-color: var(--emas-light); }
+
+  /* ===== PAGE CONTAINER ===== */
+  .page { display: none; }
+  .page.active { display: block; }
+
+  /* ===== MAIN LAYOUT ===== */
+  .container {
+    max-width: 1300px;
+    margin: 0 auto;
+    padding: 18px 16px 40px;
+  }
+
+  .layout {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+
+  @media (min-width: 900px) {
+    .layout {
+      grid-template-columns: 320px 1fr;
+      align-items: start;
+    }
+  }
+
+  /* ===== PANEL ===== */
+  .panel {
+    background: white;
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .panel-head {
+    background: var(--hijau);
+    color: white;
+    padding: 12px 18px;
+    font-weight: 600;
+    font-size: 0.9rem;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .panel-body { padding: 16px; }
+
+  /* ===== SANTRI LIST ===== */
+  .santri-search {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .santri-search input {
+    flex: 1;
+    border: 1.5px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-family: inherit;
+    font-size: 0.85rem;
+    background: var(--krem);
+    color: var(--teks);
+    outline: none;
+    transition: border-color 0.2s;
+  }
+  .santri-search input:focus { border-color: var(--hijau-light); }
+
+  .btn {
+    border: none;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-family: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.18s;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .btn-hijau { background: var(--hijau); color: white; }
+  .btn-hijau:hover { background: var(--hijau-light); }
+  .btn-emas { background: var(--emas); color: white; }
+  .btn-emas:hover { background: var(--emas-light); }
+  .btn-merah { background: var(--merah); color: white; }
+  .btn-merah:hover { background: #e74c3c; }
+  .btn-abu { background: #e0e0e0; color: #444; }
+  .btn-abu:hover { background: #d0d0d0; }
+  .btn-biru { background: var(--biru); color: white; }
+  .btn-sm { padding: 5px 10px; font-size: 0.75rem; }
+
+  .santri-list {
+    max-height: 460px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .santri-item {
+    padding: 10px 13px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    transition: background 0.15s;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .santri-item:last-child { border-bottom: none; }
+  .santri-item:hover { background: var(--krem); }
+  .santri-item.active { background: #e8f5ef; border-left: 3px solid var(--hijau); }
+  .santri-name { font-weight: 600; font-size: 0.87rem; }
+  .santri-kamar { font-size: 0.73rem; color: var(--teks-sub); }
+  .badge-tunggakan {
+    font-size: 0.68rem;
+    background: #fde8e8;
+    color: var(--merah);
+    border-radius: 20px;
+    padding: 2px 7px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .badge-ok {
+    font-size: 0.68rem;
+    background: #e8f5ef;
+    color: var(--hijau);
+    border-radius: 20px;
+    padding: 2px 7px;
+    font-weight: 700;
+  }
+
+  /* ===== MODAL ===== */
+  .modal-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.5);
+    z-index: 200;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .modal-overlay.open { display: flex; }
+  .modal {
+    background: white;
+    border-radius: 16px;
+    padding: 24px;
+    width: 100%;
+    max-width: 480px;
+    box-shadow: 0 8px 40px rgba(0,0,0,0.25);
+    max-height: 90vh;
+    overflow-y: auto;
+  }
+  .modal h2 {
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--hijau);
+    margin-bottom: 16px;
+    padding-bottom: 10px;
+    border-bottom: 1.5px solid var(--border);
+  }
+  .form-row { margin-bottom: 13px; }
+  .form-row label {
+    display: block;
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--teks-sub);
+    margin-bottom: 5px;
+  }
+  .form-row input, .form-row select {
+    width: 100%;
+    border: 1.5px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 12px;
+    font-family: inherit;
+    font-size: 0.86rem;
+    color: var(--teks);
+    background: var(--krem);
+    outline: none;
+    transition: border-color 0.2s;
+  }
+  .form-row input:focus, .form-row select:focus { border-color: var(--hijau-light); }
+  .form-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; }
+
+  /* ===== DETAIL SANTRI ===== */
+  .santri-detail-name {
+    font-family: 'Amiri', serif;
+    font-size: 1.4rem;
+    font-weight: 700;
+    color: var(--hijau);
+  }
+  .santri-detail-meta {
+    font-size: 0.78rem;
+    color: var(--teks-sub);
+    margin-top: 2px;
+    margin-bottom: 14px;
+  }
+
+  .tabs {
+    display: flex;
+    gap: 4px;
+    border-bottom: 2px solid var(--border);
+    margin-bottom: 16px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab-btn {
+    border: none;
+    background: none;
+    padding: 8px 14px;
+    font-family: inherit;
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--teks-sub);
+    cursor: pointer;
+    border-bottom: 3px solid transparent;
+    margin-bottom: -2px;
+    white-space: nowrap;
+    transition: all 0.15s;
+  }
+  .tab-btn.active { color: var(--hijau); border-bottom-color: var(--hijau); }
+  .tab-btn:hover { color: var(--hijau-light); }
+  .tab-content { display: none; }
+  .tab-content.active { display: block; }
+
+  /* PEMBAYARAN */
+  .bayar-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 600px) { .bayar-grid { grid-template-columns: 1fr; } }
+  .bayar-card {
+    border: 1.5px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    background: var(--krem);
+    position: relative;
+    transition: box-shadow 0.15s;
+  }
+  .bayar-card:hover { box-shadow: 0 2px 10px rgba(26,92,58,0.1); }
+  .bayar-card.selected { border-color: var(--hijau); background: #e8f5ef; }
+  .bayar-card label { display: flex; align-items: flex-start; gap: 9px; cursor: pointer; }
+  .bayar-card input[type=checkbox] {
+    width: 17px; height: 17px;
+    accent-color: var(--hijau);
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+  .bayar-card-title { font-weight: 700; font-size: 0.82rem; color: var(--hijau); line-height: 1.3; }
+  .bayar-card-nominal { font-size: 0.78rem; color: var(--teks-sub); margin-top: 2px; }
+  .bayar-card-input { margin-top: 8px; }
+  .bayar-card-input input {
+    width: 100%;
+    border: 1.5px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-family: inherit;
+    font-size: 0.82rem;
+    background: white;
+    outline: none;
+  }
+  .bayar-card-input input:focus { border-color: var(--hijau-light); }
+
+  .saudara-toggle {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 12px;
+    background: var(--krem);
+    border: 1.5px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 13px;
+    font-size: 0.83rem;
+    font-weight: 600;
+  }
+  .saudara-toggle input[type=checkbox] {
+    width: 17px; height: 17px;
+    accent-color: var(--emas);
+  }
+
+  .total-box {
+    background: linear-gradient(135deg, var(--hijau) 0%, var(--hijau-mid) 100%);
+    color: white;
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .total-label { font-size: 0.85rem; opacity: 0.85; }
+  .total-amount { font-family: 'Amiri', serif; font-size: 1.7rem; font-weight: 700; color: var(--emas-light); }
+
+  .rincian-list { font-size: 0.82rem; color: var(--teks-sub); margin-bottom: 14px; }
+  .rincian-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 5px 0;
+    border-bottom: 1px dashed var(--border);
+  }
+  .rincian-row:last-child { border-bottom: none; }
+  .rincian-row .nama { color: var(--teks); }
+  .rincian-row .nom { font-weight: 700; color: var(--hijau); }
+
+  /* RIWAYAT */
+  .riwayat-item {
+    border: 1.5px solid var(--border);
+    border-radius: 10px;
+    margin-bottom: 10px;
+    overflow: hidden;
+  }
+  .riwayat-head {
+    background: var(--krem-dark);
+    padding: 10px 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    cursor: pointer;
+  }
+  .riwayat-tanggal { font-size: 0.78rem; color: var(--teks-sub); }
+  .riwayat-total { font-weight: 700; color: var(--hijau); font-size: 0.9rem; }
+  .riwayat-body {
+    padding: 12px 14px;
+    display: none;
+    border-top: 1px solid var(--border);
+  }
+  .riwayat-body.open { display: block; }
+  .riwayat-detail { font-size: 0.8rem; }
+  .riwayat-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 4px 0;
+    border-bottom: 1px dashed var(--border);
+  }
+  .riwayat-row:last-child { border-bottom: none; }
+
+  /* STRUK */
+  .struk-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.55);
+    z-index: 300;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .struk-overlay.open { display: flex; }
+  .struk {
+    background: white;
+    border-radius: 14px;
+    width: 100%;
+    max-width: 380px;
+    box-shadow: 0 8px 40px rgba(0,0,0,0.25);
+    overflow: hidden;
+  }
+  .struk-head {
+    background: var(--hijau);
+    color: white;
+    text-align: center;
+    padding: 18px 16px 14px;
+  }
+  .struk-head h2 { font-family: 'Amiri', serif; font-size: 1.2rem; }
+  .struk-head p { font-size: 0.72rem; opacity: 0.8; margin-top: 2px; }
+  .struk-body { padding: 16px; }
+  .struk-santri { font-weight: 700; font-size: 1rem; color: var(--hijau); }
+  .struk-meta { font-size: 0.74rem; color: var(--teks-sub); margin-bottom: 12px; }
+  .struk-divider { border: none; border-top: 1.5px dashed var(--border); margin: 10px 0; }
+  .struk-row { display: flex; justify-content: space-between; font-size: 0.82rem; padding: 4px 0; }
+  .struk-total-row {
+    display: flex;
+    justify-content: space-between;
+    font-weight: 700;
+    font-size: 1rem;
+    padding: 8px 0 4px;
+    color: var(--hijau);
+  }
+  .struk-footer {
+    text-align: center;
+    font-size: 0.72rem;
+    color: var(--teks-sub);
+    padding: 10px 16px 16px;
+    border-top: 1px dashed var(--border);
+    margin-top: 6px;
+  }
+  .struk-actions { display: flex; gap: 10px; padding: 0 16px 16px; }
+  .struk-actions .btn { flex: 1; justify-content: center; }
+
+  /* EMPTY STATE */
+  .empty-state {
+    text-align: center;
+    padding: 36px 20px;
+    color: var(--teks-sub);
+    font-size: 0.85rem;
+  }
+  .empty-state .icon { font-size: 2.5rem; margin-bottom: 8px; }
+
+  /* SCROLL */
+  ::-webkit-scrollbar { width: 6px; }
+  ::-webkit-scrollbar-track { background: var(--krem); }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+  /* TOAST */
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    background: var(--hijau);
+    color: white;
+    padding: 12px 20px;
+    border-radius: 10px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.2);
+    z-index: 999;
+    transform: translateY(80px);
+    opacity: 0;
+    transition: all 0.3s;
+    max-width: 300px;
+  }
+  .toast.show { transform: translateY(0); opacity: 1; }
+
+  /* ===== DASHBOARD ===== */
+  .dashboard-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 14px;
+    margin-bottom: 24px;
+  }
+  .stat-card {
+    background: white;
+    border-radius: 14px;
+    padding: 18px;
+    border: 1.5px solid var(--border);
+    box-shadow: var(--shadow);
+  }
+  .stat-icon { font-size: 1.8rem; margin-bottom: 8px; }
+  .stat-value {
+    font-family: 'Amiri', serif;
+    font-size: 1.6rem;
+    font-weight: 700;
+    color: var(--hijau);
+    line-height: 1.1;
+  }
+  .stat-label { font-size: 0.75rem; color: var(--teks-sub); margin-top: 4px; font-weight: 600; }
+
+  .dashboard-section {
+    background: white;
+    border-radius: 14px;
+    border: 1.5px solid var(--border);
+    box-shadow: var(--shadow);
+    margin-bottom: 18px;
+    overflow: hidden;
+  }
+  .dashboard-section-head {
+    background: var(--hijau);
+    color: white;
+    padding: 11px 18px;
+    font-weight: 700;
+    font-size: 0.9rem;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .dashboard-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.82rem;
+  }
+  .dashboard-table th {
+    background: var(--krem-dark);
+    padding: 9px 14px;
+    text-align: left;
+    font-weight: 700;
+    color: var(--teks-sub);
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .dashboard-table td {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  .dashboard-table tr:last-child td { border-bottom: none; }
+  .dashboard-table tr:hover td { background: var(--krem); }
+
+  /* READONLY overlay */
+  .readonly-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(249,244,232,0.6);
+    z-index: 10;
+    border-radius: inherit;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.82rem;
+    color: var(--teks-sub);
+    font-weight: 600;
+    pointer-events: none;
+  }
+
+  .no-santri-msg {
+    color: var(--teks-sub);
+    font-size: 0.85rem;
+    text-align: center;
+    padding: 20px;
+  }
+
+  /* SETUP BANNER */
+  .setup-banner {
+    background: linear-gradient(135deg, #1e3a5f, #2471a3);
+    color: white;
+    padding: 18px 22px;
+    border-radius: 14px;
+    margin-bottom: 20px;
+    font-size: 0.85rem;
+    line-height: 1.7;
+    border-left: 5px solid var(--emas);
+  }
+  .setup-banner h3 {
+    font-size: 1rem;
+    margin-bottom: 8px;
+    color: var(--emas-light);
+  }
+  .setup-banner code {
+    background: rgba(255,255,255,0.15);
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-family: monospace;
+    font-size: 0.82rem;
+  }
+
+  @media (max-width: 500px) {
+    .header-inner { padding: 10px 14px; }
+    .header-title h1 { font-size: 1.05rem; }
+    .logo-circle { width: 40px; height: 40px; font-size: 18px; }
+    .container { padding: 12px 10px 30px; }
+  }
+</style>
+</head>
+<body>
+
+<!-- HEADER -->
+<header>
+  <div class="header-inner">
+    <div class="logo-circle">🕌</div>
+    <div class="header-title">
+      <h1>Bahrul Maghfiroh Lajuk</h1>
+      <p>Sistem Pembayaran Santri — Online & Realtime</p>
+    </div>
+    <div class="header-right">
+      <div class="sync-indicator">
+        <div class="sync-dot"></div>
+        <span>Cloud Sync</span>
+      </div>
+      <div class="header-date" id="headerDate"></div>
+      <div id="authBtn">
+        <button class="btn btn-emas btn-sm" onclick="window._logIn?.()">🔑 Login Bendahara</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<!-- MAIN NAV -->
+<nav class="main-nav">
+  <div class="main-nav-inner">
+    <button class="nav-btn active" onclick="switchPage('page-kasir', this)">💳 Kasir</button>
+    <button class="nav-btn" onclick="switchPage('page-dashboard', this)">📊 Dashboard</button>
+    <button class="nav-btn" id="navImport" onclick="showImportModal()" style="display:none">📥 Impor Data Lama</button>
+  </div>
+</nav>
+
+<!-- ==================== PAGE: KASIR ==================== -->
+<div class="page active" id="page-kasir">
+  <div class="container">
+
+    <!-- Setup banner (hanya muncul jika Firebase belum dikonfigurasi) -->
+    <div class="setup-banner" id="setupBanner" style="display:none">
+      <h3>⚙️ Langkah Setup Firebase (baca sekali saja)</h3>
+      <ol style="margin-left:16px;margin-top:6px">
+        <li>Buka <strong>https://console.firebase.google.com</strong> → buat project baru</li>
+        <li>Klik ikon <code>&lt;/&gt;</code> → daftarkan Web App → salin <code>firebaseConfig</code></li>
+        <li>Di file HTML ini, ganti bagian <code>GANTI_API_KEY_MU</code> dst dengan config milikmu</li>
+        <li>Aktifkan <strong>Firestore Database</strong> (mode Test) & <strong>Authentication → Google</strong></li>
+        <li>Ganti <code>BENDAHARA_EMAILS</code> dengan email Google bendahara</li>
+        <li>Jika ada data lama di browser ini, klik <strong>📥 Impor Data Lama</strong> di menu atas</li>
+      </ol>
+    </div>
+
+    <div class="layout">
+      <!-- KIRI: DAFTAR SANTRI -->
+      <div>
+        <div class="panel">
+          <div class="panel-head">
+            👤 Daftar Santri
+            <button class="btn btn-emas btn-sm" style="margin-left:auto" id="btnTambah" onclick="openAddSantri()">+ Tambah</button>
+          </div>
+          <div class="panel-body">
+            <div class="santri-search">
+              <input type="text" id="searchInput" placeholder="Cari nama santri..." oninput="renderSantriList()">
+            </div>
+            <div class="santri-list" id="santriList">
+              <div class="no-santri-msg">⏳ Memuat data...</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- KANAN: DETAIL -->
+      <div>
+        <div class="panel" id="detailPanel">
+          <div class="panel-head">📋 Detail & Pembayaran</div>
+          <div class="panel-body" id="detailBody">
+            <div class="empty-state">
+              <div class="icon">📌</div>
+              <div>Pilih santri dari daftar<br>untuk melihat detail pembayaran</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== PAGE: DASHBOARD ==================== -->
+<div class="page" id="page-dashboard">
+  <div class="container">
+    <div id="dashboardContent">
+      <div class="empty-state"><div class="icon">⏳</div><div>Memuat dashboard...</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL TAMBAH SANTRI -->
+<div class="modal-overlay" id="addSantriModal">
+  <div class="modal">
+    <h2>➕ Tambah Data Santri</h2>
+    <div class="form-row">
+      <label>Nama Lengkap *</label>
+      <input type="text" id="addNama" placeholder="Nama santri">
+    </div>
+    <div class="form-row">
+      <label>No. Kamar / Kelas</label>
+      <input type="text" id="addKamar" placeholder="Contoh: Kamar 3 / Kelas Ula">
+    </div>
+    <div class="form-row">
+      <label>Asal Daerah</label>
+      <input type="text" id="addAsal" placeholder="Kota/Kabupaten asal">
+    </div>
+    <div class="form-actions">
+      <button class="btn btn-abu" onclick="closeAddSantri()">Batal</button>
+      <button class="btn btn-hijau" onclick="saveSantri()">💾 Simpan</button>
+    </div>
+  </div>
+</div>
+
+<!-- STRUK MODAL -->
+<div class="struk-overlay" id="strukOverlay">
+  <div class="struk">
+    <div class="struk-head">
+      <h2>🕌 Bahrul Maghfiroh Lajuk</h2>
+      <p>Bukti Pembayaran Santri</p>
+    </div>
+    <div class="struk-body" id="strukBody"></div>
+    <div class="struk-actions">
+      <button class="btn btn-abu" onclick="closeStruk()">✖ Tutup</button>
+      <button class="btn btn-hijau" onclick="downloadPDF()">⬇️ Unduh PDF</button>
+    </div>
+  </div>
+</div>
+
+<!-- TOAST -->
+<div class="toast" id="toast"></div>
+
+<script>
+// ============================================================
+// UTILITY
+// ============================================================
+function formatRp(n) {
+  if (!n && n !== 0) return 'Rp 0';
+  return 'Rp ' + Number(n).toLocaleString('id-ID');
+}
+function nowStr() {
+  return new Date().toLocaleString('id-ID', {
+    day:'2-digit', month:'long', year:'numeric', hour:'2-digit', minute:'2-digit'
+  });
+}
+function dateStr() {
+  return new Date().toLocaleDateString('id-ID', {
+    weekday:'long', day:'2-digit', month:'long', year:'numeric'
+  });
+}
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 3000);
+}
+function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2,7);
+}
+
+// Header date
+function updateHeaderDate() {
+  document.getElementById('headerDate').innerHTML =
+    dateStr() + '<br>' + new Date().toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'});
+}
+updateHeaderDate();
+setInterval(updateHeaderDate, 30000);
+
+// Cek apakah Firebase sudah dikonfigurasi
+const isFirebaseConfigured = () => {
+  try {
+    return !document.querySelector('script[type="module"]').textContent.includes('GANTI_API_KEY_MU');
+  } catch(e) { return false; }
+};
+
+let selectedId = null;
+
+// ============================================================
+// HALAMAN / NAVIGASI
+// ============================================================
+function switchPage(pageId, btn) {
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById(pageId).classList.add('active');
+  if (btn) btn.classList.add('active');
+  if (pageId === 'page-dashboard') renderDashboard();
+}
+
+// ============================================================
+// AKSES KONTROL UI
+// ============================================================
+function applyBendaharaUI() {
+  const isBendahara = window._isBendahara;
+  // Tampilkan tombol Tambah hanya untuk bendahara
+  const btnTambah = document.getElementById('btnTambah');
+  if (btnTambah) btnTambah.style.display = isBendahara ? '' : 'none';
+  // Tampilkan menu import hanya untuk bendahara
+  const navImport = document.getElementById('navImport');
+  if (navImport) navImport.style.display = isBendahara ? '' : 'none';
+}
+
+// ============================================================
+// SANTRI LIST
+// ============================================================
+function renderSantriList() {
+  const q = (document.getElementById('searchInput')?.value || '').toLowerCase();
+  const list = document.getElementById('santriList');
+  if (!list) return;
+  const data = window._santriData || [];
+  const filtered = data.filter(s => s.nama?.toLowerCase().includes(q));
+
+  if (filtered.length === 0) {
+    list.innerHTML = '<div class="no-santri-msg">Tidak ada santri ditemukan</div>';
+    return;
+  }
+
+  list.innerHTML = filtered.map(s => {
+    const totalTunggakan = getTotalTunggakan(s);
+    const badge = totalTunggakan > 0
+      ? `<span class="badge-tunggakan">${formatRp(totalTunggakan)}</span>`
+      : `<span class="badge-ok">Lunas</span>`;
+    return `
+      <div class="santri-item ${s.id === selectedId ? 'active' : ''}" onclick="selectSantri('${s.id}')">
+        <div>
+          <div class="santri-name">${s.nama}</div>
+          <div class="santri-kamar">${s.kamar || 'Kamar/Kelas belum diisi'}</div>
+        </div>
+        ${badge}
+      </div>`;
+  }).join('');
+}
+
+function getTotalTunggakan(s) {
+  return (s.tunggakan || []).reduce((a, t) => a + (t.jumlah || 0), 0);
+}
+
+// ============================================================
+// SELECT SANTRI
+// ============================================================
+function selectSantri(id) {
+  selectedId = id;
+  const s = window._santriData.find(x => x.id === id);
+  if (!s) return;
+  renderSantriList();
+  renderDetail(s);
+}
+
+function renderDetail(s) {
+  const body = document.getElementById('detailBody');
+  const isBendahara = window._isBendahara;
+
+  body.innerHTML = `
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:4px">
+      <div>
+        <div class="santri-detail-name">${s.nama}</div>
+        <div class="santri-detail-meta">
+          ${s.kamar ? '📍 ' + s.kamar : ''} ${s.asal ? '&nbsp;|&nbsp; 🏠 ' + s.asal : ''}
+        </div>
+      </div>
+      ${isBendahara ? `<button class="btn btn-merah btn-sm" onclick="hapusSantri('${s.id}')">🗑 Hapus</button>` : ''}
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab(this,'tab-bayar')">💳 Bayar</button>
+      <button class="tab-btn" onclick="switchTab(this,'tab-tunggakan')">📌 Tunggakan</button>
+      <button class="tab-btn" onclick="switchTab(this,'tab-riwayat')">📜 Riwayat</button>
+    </div>
+
+    <!-- TAB BAYAR -->
+    <div class="tab-content active" id="tab-bayar" style="position:relative">
+      ${!isBendahara ? `<div class="readonly-overlay">🔒 Login sebagai Bendahara untuk melakukan pembayaran</div>` : ''}
+      <div class="saudara-toggle">
+        <input type="checkbox" id="cbSaudara" ${!isBendahara?'disabled':''} onchange="updateTotal()" ${s.isSaudara ? 'checked' : ''}>
+        <label for="cbSaudara">👨‍👩‍👦 2 Bersaudara (Paguyuban Rp 150.000/bulan)</label>
+      </div>
+      <div class="bayar-grid">
+        <div class="bayar-card" id="card-paguyuban">
+          <label>
+            <input type="checkbox" id="cb-paguyuban" ${!isBendahara?'disabled':''} onchange="toggleCard(this,'card-paguyuban');updateTotal()">
+            <div>
+              <div class="bayar-card-title">🏛 Paguyuban</div>
+              <div class="bayar-card-nominal" id="nom-paguyuban">${s.isSaudara?'Rp 150.000':'Rp 100.000'} / bulan</div>
+            </div>
+          </label>
+        </div>
+        <div class="bayar-card" id="card-sahriyah">
+          <label>
+            <input type="checkbox" id="cb-sahriyah" ${!isBendahara?'disabled':''} onchange="toggleCard(this,'card-sahriyah');updateTotal()">
+            <div>
+              <div class="bayar-card-title">📚 Sahriyah Madin</div>
+              <div class="bayar-card-nominal">Rp 20.000 / bulan</div>
+            </div>
+          </label>
+        </div>
+        <div class="bayar-card" id="card-denda">
+          <label>
+            <input type="checkbox" id="cb-denda" ${!isBendahara?'disabled':''} onchange="toggleCard(this,'card-denda');updateTotal()">
+            <div>
+              <div class="bayar-card-title">⚠️ Denda</div>
+              <div class="bayar-card-nominal">Nominal bebas</div>
+            </div>
+          </label>
+          <div class="bayar-card-input">
+            <input type="number" id="inp-denda" placeholder="Masukkan nominal" oninput="updateTotal()" min="0" ${!isBendahara?'disabled':''}>
+          </div>
+        </div>
+        <div class="bayar-card" id="card-hutang">
+          <label>
+            <input type="checkbox" id="cb-hutang" ${!isBendahara?'disabled':''} onchange="toggleCard(this,'card-hutang');updateTotal()">
+            <div>
+              <div class="bayar-card-title">🛒 Hutang BM Mart</div>
+              <div class="bayar-card-nominal">Nominal bebas</div>
+            </div>
+          </label>
+          <div class="bayar-card-input">
+            <input type="number" id="inp-hutang" placeholder="Masukkan nominal" oninput="updateTotal()" min="0" ${!isBendahara?'disabled':''}>
+          </div>
+        </div>
+        <div class="bayar-card" id="card-ujian">
+          <label>
+            <input type="checkbox" id="cb-ujian" ${!isBendahara?'disabled':''} onchange="toggleCard(this,'card-ujian');updateTotal()">
+            <div>
+              <div class="bayar-card-title">📝 Ujian Madin</div>
+              <div class="bayar-card-nominal">Nominal bebas</div>
+            </div>
+          </label>
+          <div class="bayar-card-input">
+            <input type="number" id="inp-ujian" placeholder="Masukkan nominal" oninput="updateTotal()" min="0" ${!isBendahara?'disabled':''}>
+          </div>
+        </div>
+        <div class="bayar-card" id="card-haflah">
+          <label>
+            <input type="checkbox" id="cb-haflah" ${!isBendahara?'disabled':''} onchange="toggleCard(this,'card-haflah');updateTotal()">
+            <div>
+              <div class="bayar-card-title">🎉 Haflah Madin</div>
+              <div class="bayar-card-nominal">Nominal bebas</div>
+            </div>
+          </label>
+          <div class="bayar-card-input">
+            <input type="number" id="inp-haflah" placeholder="Masukkan nominal" oninput="updateTotal()" min="0" ${!isBendahara?'disabled':''}>
+          </div>
+        </div>
+        <div class="bayar-card" id="card-kitab">
+          <label>
+            <input type="checkbox" id="cb-kitab" ${!isBendahara?'disabled':''} onchange="toggleCard(this,'card-kitab');updateTotal()">
+            <div>
+              <div class="bayar-card-title">📖 Kitab Madin</div>
+              <div class="bayar-card-nominal">Nominal bebas</div>
+            </div>
+          </label>
+          <div class="bayar-card-input">
+            <input type="number" id="inp-kitab" placeholder="Masukkan nominal" oninput="updateTotal()" min="0" ${!isBendahara?'disabled':''}>
+          </div>
+        </div>
+        <div class="bayar-card" id="card-pangkal">
+          <label>
+            <input type="checkbox" id="cb-pangkal" ${!isBendahara?'disabled':''} onchange="toggleCard(this,'card-pangkal');updateTotal()">
+            <div>
+              <div class="bayar-card-title">🏷 Pangkal Madin</div>
+              <div class="bayar-card-nominal">Nominal bebas</div>
+            </div>
+          </label>
+          <div class="bayar-card-input">
+            <input type="number" id="inp-pangkal" placeholder="Masukkan nominal" oninput="updateTotal()" min="0" ${!isBendahara?'disabled':''}>
+          </div>
+        </div>
+      </div>
+
+      <div class="rincian-list" id="rincianList" style="display:none">
+        <div style="font-weight:700;font-size:0.82rem;color:var(--hijau);margin-bottom:6px">Rincian Pembayaran:</div>
+        <div id="rincianRows"></div>
+      </div>
+
+      <div class="total-box">
+        <div>
+          <div class="total-label">Total Pembayaran</div>
+          <div class="total-amount" id="totalAmount">Rp 0</div>
+        </div>
+        ${isBendahara ? `<button class="btn btn-emas" onclick="prosesBayar('${s.id}')" style="font-size:0.88rem;padding:10px 18px">✅ Proses Bayar</button>` : `<span style="font-size:0.75rem;opacity:0.7">🔒 Hanya Bendahara</span>`}
+      </div>
+    </div>
+
+    <!-- TAB TUNGGAKAN -->
+    <div class="tab-content" id="tab-tunggakan">
+      ${renderTunggakanTab(s)}
+    </div>
+
+    <!-- TAB RIWAYAT -->
+    <div class="tab-content" id="tab-riwayat">
+      ${renderRiwayatTab(s)}
+    </div>
+  `;
+
+  if (isBendahara) {
+    document.getElementById('cbSaudara')?.addEventListener('change', async function() {
+      const s2 = window._santriData.find(x => x.id === selectedId);
+      if (s2) {
+        s2.isSaudara = this.checked;
+        await window._updateSantriInCloud(s2);
+      }
+      const nom = document.getElementById('nom-paguyuban');
+      if (nom) nom.textContent = this.checked ? 'Rp 150.000 / bulan' : 'Rp 100.000 / bulan';
+      updateTotal();
+    });
+  }
+}
+
+// ============================================================
+// TUNGGAKAN
+// ============================================================
+const TUNGGAKAN_ITEMS = [
+  { id: 'tg-paguyuban',  nama: 'Paguyuban',      ikon: '🏛' },
+  { id: 'tg-sahriyah',  nama: 'Sahriyah Madin',  ikon: '📚' },
+  { id: 'tg-denda',     nama: 'Denda',            ikon: '⚠️' },
+  { id: 'tg-hutang',    nama: 'Hutang BM Mart',   ikon: '🛒' },
+  { id: 'tg-ujian',     nama: 'Ujian Madin',      ikon: '📝' },
+  { id: 'tg-haflah',    nama: 'Haflah Madin',     ikon: '🎉' },
+  { id: 'tg-kitab',     nama: 'Kitab Madin',      ikon: '📖' },
+  { id: 'tg-pangkal',   nama: 'Pangkal Madin',    ikon: '🏷' },
+];
+
+function renderTunggakanTab(s) {
+  const isBendahara = window._isBendahara;
+  return `
+    ${!isBendahara ? '<div style="background:#fff8e1;border-radius:9px;padding:10px 14px;font-size:0.82rem;color:#b7791f;margin-bottom:12px">🔒 Hanya Bendahara yang bisa menambah/mengedit tunggakan</div>' : ''}
+    <div style="font-size:0.82rem;color:var(--teks-sub);margin-bottom:10px">
+      Isi nominal tunggakan yang belum dibayar, lalu klik <strong style="color:var(--hijau)">Simpan Tunggakan</strong>.
+    </div>
+    <div class="bayar-grid" id="tg-grid">
+      ${TUNGGAKAN_ITEMS.map(item => `
+        <div class="bayar-card">
+          <div class="bayar-card-title">${item.ikon} ${item.nama}</div>
+          <div class="bayar-card-input" style="margin-top:6px">
+            <input type="number" id="${item.id}" placeholder="Nominal tunggakan" min="0" ${!isBendahara?'disabled':''}
+              style="width:100%;border:1.5px solid var(--border);border-radius:7px;padding:7px 10px;font-family:inherit;font-size:0.82rem;background:white;outline:none"
+              onfocus="this.style.borderColor='var(--hijau-light)'" onblur="this.style.borderColor='var(--border)'">
+          </div>
+        </div>
+      `).join('')}
+    </div>
+    ${isBendahara ? `
+    <div style="margin-bottom:16px">
+      <button class="btn btn-hijau" style="width:100%;justify-content:center;padding:11px" onclick="simpanTunggakanGrid('${s.id}')">
+        💾 Simpan Tunggakan
+      </button>
+    </div>` : ''}
+    <div id="tg-list-wrap">
+      ${renderTunggakanList(s)}
+    </div>
+  `;
+}
+
+function renderTunggakanList(s) {
+  const isBendahara = window._isBendahara;
+  const tunggakan = s.tunggakan || [];
+  if (tunggakan.length === 0) {
+    return '<div class="empty-state" style="padding:20px 0"><div class="icon">✅</div><div>Semua tunggakan sudah lunas!</div></div>';
+  }
+  const total = tunggakan.reduce((a,t) => a + (t.jumlah||0), 0);
+  return `
+    <div style="border-top:2px solid var(--border);padding-top:12px">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+        <span style="font-weight:700;font-size:0.83rem;color:var(--hijau)">📌 Tunggakan Tersimpan</span>
+        <span style="font-weight:700;color:var(--merah);font-size:0.92rem">${formatRp(total)}</span>
+      </div>
+      ${tunggakan.map((t,i) => `
+        <div style="border:1.5px solid var(--border);border-radius:10px;margin-bottom:10px;overflow:hidden;background:white">
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 13px;background:#fff8f8;border-bottom:1px solid var(--border)">
+            <div>
+              <div style="font-weight:700;font-size:0.86rem;color:var(--hijau)">${t.jenis}</div>
+              <div style="font-size:0.71rem;color:var(--teks-sub)">Dicatat: ${t.tanggal}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <div style="text-align:right">
+                <div style="font-size:0.7rem;color:var(--teks-sub)">Sisa tunggakan</div>
+                <div style="font-weight:800;color:var(--merah);font-size:0.97rem">${formatRp(t.jumlah)}</div>
+              </div>
+              ${isBendahara ? `<button class="btn btn-merah btn-sm" onclick="hapusTunggakan('${s.id}',${i})">✖</button>` : ''}
+            </div>
+          </div>
+          ${isBendahara ? `
+          <div style="padding:10px 13px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <div style="flex:1;min-width:120px">
+              <div style="font-size:0.72rem;color:var(--teks-sub);margin-bottom:4px">Nominal dibayar sekarang:</div>
+              <input type="number" id="bayar-tg-${i}" placeholder="Masukkan nominal" min="1" max="${t.jumlah}"
+                style="width:100%;border:1.5px solid var(--border);border-radius:7px;padding:7px 10px;font-family:inherit;font-size:0.83rem;background:var(--krem);outline:none">
+            </div>
+            <div style="display:flex;gap:6px;align-items:flex-end;padding-top:16px">
+              <button class="btn btn-abu btn-sm" onclick="isiLunas(${i},${t.jumlah})">💯 Lunas</button>
+              <button class="btn btn-hijau btn-sm" onclick="bayarTunggakan('${s.id}',${i})" style="padding:6px 14px">✅ Bayar</button>
+            </div>
+          </div>` : ''}
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function isiLunas(idx, jumlah) {
+  const inp = document.getElementById('bayar-tg-' + idx);
+  if (inp) inp.value = jumlah;
+}
+
+async function bayarTunggakan(santriId, idx) {
+  if (!window._isBendahara) { showToast('🔒 Hanya bendahara yang bisa melakukan ini'); return; }
+  const s = window._santriData.find(x => x.id === santriId);
+  if (!s || !s.tunggakan) return;
+  const t = s.tunggakan[idx];
+  if (!t) return;
+
+  const inp = document.getElementById('bayar-tg-' + idx);
+  const bayar = parseInt(inp?.value) || 0;
+
+  if (bayar <= 0) { showToast('❗ Isi nominal yang dibayar'); return; }
+  if (bayar > t.jumlah) { showToast('❗ Nominal melebihi sisa tunggakan (' + formatRp(t.jumlah) + ')'); return; }
+
+  if (!s.riwayat) s.riwayat = [];
+  const label = bayar >= t.jumlah ? `Pelunasan Tunggakan: ${t.jenis}` : `Cicilan Tunggakan: ${t.jenis}`;
+  s.riwayat.push({ tanggal: nowStr(), items: [{ nama: label, nominal: bayar }], total: bayar });
+
+  const sisa = t.jumlah - bayar;
+  const namaJenis = t.jenis;
+
+  if (sisa <= 0) {
+    s.tunggakan.splice(idx, 1);
+    showToast(`✅ Tunggakan "${namaJenis}" LUNAS!`);
+  } else {
+    s.tunggakan[idx].jumlah = sisa;
+    showToast(`✅ Dibayar ${formatRp(bayar)} · Sisa ${formatRp(sisa)}`);
+  }
+
+  await window._updateSantriInCloud(s);
+
+  const wrap = document.getElementById('tg-list-wrap');
+  if (wrap) wrap.innerHTML = renderTunggakanList(window._santriData.find(x => x.id === santriId));
+
+  showStruk(s, [{ nama: label, nominal: bayar }], bayar,
+    sisa > 0 ? `Sisa tunggakan: ${formatRp(sisa)}` : 'LUNAS ✅'
+  );
+}
+
+async function simpanTunggakanGrid(id) {
+  if (!window._isBendahara) { showToast('🔒 Hanya bendahara yang bisa melakukan ini'); return; }
+  const s = window._santriData.find(x => x.id === id);
+  if (!s) return;
+  if (!s.tunggakan) s.tunggakan = [];
+
+  let added = 0;
+  TUNGGAKAN_ITEMS.forEach(item => {
+    const inp = document.getElementById(item.id);
+    if (!inp) return;
+    const val = parseInt(inp.value) || 0;
+    if (val > 0) {
+      s.tunggakan.push({ jenis: item.nama, jumlah: val, tanggal: dateStr() });
+      inp.value = '';
+      added++;
+    }
+  });
+
+  if (added === 0) { showToast('❗ Isi minimal satu nominal tunggakan'); return; }
+
+  await window._updateSantriInCloud(s);
+  renderSantriList();
+
+  const wrap = document.getElementById('tg-list-wrap');
+  if (wrap) wrap.innerHTML = renderTunggakanList(window._santriData.find(x => x.id === id));
+
+  showToast(`✅ ${added} tunggakan berhasil disimpan`);
+}
+
+async function hapusTunggakan(id, idx) {
+  if (!window._isBendahara) return;
+  if (!confirm('Hapus tunggakan ini?')) return;
+  const s = window._santriData.find(x => x.id === id);
+  if (!s || !s.tunggakan) return;
+  s.tunggakan.splice(idx, 1);
+  await window._updateSantriInCloud(s);
+  renderSantriList();
+  const wrap = document.getElementById('tg-list-wrap');
+  if (wrap) wrap.innerHTML = renderTunggakanList(window._santriData.find(x => x.id === id));
+  showToast('Tunggakan dihapus');
+}
+
+// ============================================================
+// RIWAYAT
+// ============================================================
+function renderRiwayatTab(s) {
+  const riwayat = (s.riwayat || []).slice().reverse();
+  if (riwayat.length === 0) {
+    return '<div class="empty-state"><div class="icon">📜</div><div>Belum ada riwayat pembayaran</div></div>';
+  }
+  return riwayat.map((r, i) => `
+    <div class="riwayat-item">
+      <div class="riwayat-head" onclick="toggleRiwayat('rh-${i}')">
+        <div>
+          <div style="font-weight:600;font-size:0.84rem">${r.tanggal}</div>
+          <div class="riwayat-tanggal">${r.items.length} item</div>
+        </div>
+        <div class="riwayat-total">${formatRp(r.total)}</div>
+      </div>
+      <div class="riwayat-body" id="rh-${i}">
+        <div class="riwayat-detail">
+          ${r.items.map(it => `
+            <div class="riwayat-row">
+              <span>${it.nama}</span>
+              <span style="font-weight:600;color:var(--hijau)">${formatRp(it.nominal)}</span>
+            </div>
+          `).join('')}
+          <div style="margin-top:8px;font-size:0.75rem;color:var(--teks-sub)">Dicatat · ${r.tanggal}</div>
+        </div>
+      </div>
+    </div>
+  `).join('');
+}
+
+function toggleRiwayat(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.toggle('open');
+}
+
+// ============================================================
+// TABS
+// ============================================================
+function switchTab(btn, tabId) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+  btn.classList.add('active');
+  const tab = document.getElementById(tabId);
+  if (tab) tab.classList.add('active');
+}
+
+// ============================================================
+// TOTAL UPDATE
+// ============================================================
+const ITEMS = [
+  { id: 'paguyuban', nama: 'Paguyuban', fixed: true },
+  { id: 'sahriyah', nama: 'Sahriyah Madin', nominal: 20000 },
+  { id: 'denda', nama: 'Denda' },
+  { id: 'hutang', nama: 'Hutang BM Mart' },
+  { id: 'ujian', nama: 'Ujian Madin' },
+  { id: 'haflah', nama: 'Haflah Madin' },
+  { id: 'kitab', nama: 'Kitab Madin' },
+  { id: 'pangkal', nama: 'Pangkal Madin' },
+];
+
+function toggleCard(cb, cardId) {
+  const card = document.getElementById(cardId);
+  if (card) { cb.checked ? card.classList.add('selected') : card.classList.remove('selected'); }
+}
+
+function updateTotal() {
+  let total = 0;
+  const rows = [];
+  const isSaudara = document.getElementById('cbSaudara')?.checked;
+
+  ITEMS.forEach(item => {
+    const cb = document.getElementById('cb-' + item.id);
+    if (!cb || !cb.checked) return;
+    let nom = 0;
+    if (item.id === 'paguyuban') {
+      nom = isSaudara ? 150000 : 100000;
+    } else if (item.nominal) {
+      nom = item.nominal;
+    } else {
+      const inp = document.getElementById('inp-' + item.id);
+      nom = inp ? (parseInt(inp.value) || 0) : 0;
+    }
+    total += nom;
+    rows.push({ nama: item.nama, nominal: nom });
+  });
+
+  document.getElementById('totalAmount').textContent = formatRp(total);
+
+  const rincian = document.getElementById('rincianList');
+  const rincianRows = document.getElementById('rincianRows');
+  if (rows.length > 0) {
+    rincian.style.display = 'block';
+    rincianRows.innerHTML = rows.map(r => `
+      <div class="rincian-row">
+        <span class="nama">${r.nama}</span>
+        <span class="nom">${formatRp(r.nominal)}</span>
+      </div>
+    `).join('');
+  } else {
+    rincian.style.display = 'none';
+  }
+}
+
+// ============================================================
+// PROSES BAYAR
+// ============================================================
+async function prosesBayar(id) {
+  if (!window._isBendahara) { showToast('🔒 Hanya bendahara yang bisa melakukan ini'); return; }
+  const s = window._santriData.find(x => x.id === id);
+  if (!s) return;
+  const isSaudara = document.getElementById('cbSaudara')?.checked;
+
+  let total = 0;
+  const items = [];
+
+  ITEMS.forEach(item => {
+    const cb = document.getElementById('cb-' + item.id);
+    if (!cb || !cb.checked) return;
+    let nom = 0;
+    if (item.id === 'paguyuban') {
+      nom = isSaudara ? 150000 : 100000;
+    } else if (item.nominal) {
+      nom = item.nominal;
+    } else {
+      const inp = document.getElementById('inp-' + item.id);
+      nom = inp ? (parseInt(inp.value) || 0) : 0;
+    }
+    if (nom <= 0 && !item.nominal && item.id !== 'paguyuban') return;
+    total += nom;
+    items.push({
+      nama: item.id === 'paguyuban' ? `Paguyuban${isSaudara?' (2 Bersaudara)':''}` : item.nama,
+      nominal: nom
+    });
+  });
+
+  if (items.length === 0) { showToast('❗ Pilih minimal satu jenis pembayaran'); return; }
+  if (total === 0) { showToast('❗ Total tidak boleh 0'); return; }
+
+  if (!s.riwayat) s.riwayat = [];
+  s.riwayat.push({ tanggal: nowStr(), items, total });
+
+  await window._updateSantriInCloud(s);
+  renderSantriList();
+
+  showStruk(s, items, total);
+}
+
+// ============================================================
+// STRUK
+// ============================================================
+function showStruk(s, items, total, catatan) {
+  const body = document.getElementById('strukBody');
+  body.innerHTML = `
+    <div class="struk-santri">${s.nama}</div>
+    <div class="struk-meta">${s.kamar || ''} &nbsp;·&nbsp; ${nowStr()}</div>
+    <hr class="struk-divider">
+    ${items.map(it => `
+      <div class="struk-row">
+        <span>${it.nama}</span>
+        <span style="font-weight:600">${formatRp(it.nominal)}</span>
+      </div>
+    `).join('')}
+    <hr class="struk-divider">
+    <div class="struk-total-row">
+      <span>TOTAL</span>
+      <span>${formatRp(total)}</span>
+    </div>
+    ${catatan ? `<div style="margin-top:8px;background:${catatan.includes('LUNAS')? '#e8f5ef':'#fff8e1'};border-radius:7px;padding:7px 10px;font-size:0.8rem;font-weight:600;color:${catatan.includes('LUNAS')? 'var(--hijau)':'#b7791f'};text-align:center">${catatan}</div>` : ''}
+    <div class="struk-footer">
+      Terima kasih · Barakallah fii umrik<br>
+      Pondok Pesantren Bahrul Maghfiroh Lajuk
+    </div>
+  `;
+  document.getElementById('strukOverlay').classList.add('open');
+}
+
+function closeStruk() {
+  document.getElementById('strukOverlay').classList.remove('open');
+  const s = window._santriData.find(x => x.id === selectedId);
+  if (s) renderDetail(s);
+}
+
+function downloadPDF() {
+  const s = window._santriData.find(x => x.id === selectedId);
+  if (!s) return;
+
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ unit: 'mm', format: 'a5', orientation: 'portrait' });
+  const W = 148; const margin = 14; const colRight = W - margin;
+  let y = 0;
+
+  doc.setFillColor(26, 92, 58);
+  doc.rect(0, 0, W, 34, 'F');
+  doc.setTextColor(201, 162, 39);
+  doc.setFontSize(14);
+  doc.setFont('helvetica', 'bold');
+  doc.text('Bahrul Maghfiroh Lajuk', W / 2, 11, { align: 'center' });
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(8.5);
+  doc.setFont('helvetica', 'normal');
+  doc.text('Pondok Pesantren', W / 2, 18, { align: 'center' });
+  doc.text('Bukti Pembayaran Santri', W / 2, 24, { align: 'center' });
+  doc.setDrawColor(201, 162, 39);
+  doc.setLineWidth(0.7);
+  doc.line(0, 34, W, 34);
+  y = 42;
+
+  doc.setTextColor(26, 92, 58);
+  doc.setFontSize(12);
+  doc.setFont('helvetica', 'bold');
+  doc.text(s.nama, margin, y);
+  y += 6;
+  doc.setTextColor(90, 90, 90);
+  doc.setFontSize(8);
+  doc.setFont('helvetica', 'normal');
+  const metaLine = [s.kamar, s.asal].filter(Boolean).join('  ·  ');
+  if (metaLine) { doc.text(metaLine, margin, y); y += 5; }
+  doc.text('Tanggal: ' + nowStr(), margin, y);
+  y += 8;
+
+  doc.setDrawColor(212, 201, 168);
+  doc.setLineWidth(0.3);
+  doc.setLineDash([2, 1.5]);
+  doc.line(margin, y, colRight, y);
+  y += 6;
+  doc.setLineDash([]);
+
+  doc.setTextColor(26, 92, 58);
+  doc.setFontSize(8.5);
+  doc.setFont('helvetica', 'bold');
+  doc.text('RINCIAN PEMBAYARAN', margin, y);
+  y += 6;
+
+  const strukRows = document.querySelectorAll('#strukBody .struk-row');
+  doc.setFontSize(9);
+  doc.setFont('helvetica', 'normal');
+  strukRows.forEach((row, i) => {
+    const spans = row.querySelectorAll('span');
+    if (spans.length < 2) return;
+    const nama = spans[0].textContent.trim();
+    const nom = spans[1].textContent.trim();
+    if (i % 2 === 0) {
+      doc.setFillColor(249, 244, 232);
+      doc.rect(margin - 2, y - 4.5, colRight - margin + 4, 7, 'F');
+    }
+    doc.setTextColor(30, 30, 30);
+    doc.text(nama, margin, y);
+    doc.setTextColor(26, 92, 58);
+    doc.setFont('helvetica', 'bold');
+    doc.text(nom, colRight, y, { align: 'right' });
+    doc.setFont('helvetica', 'normal');
+    doc.setDrawColor(212, 201, 168);
+    doc.setLineWidth(0.2);
+    doc.line(margin, y + 2.5, colRight, y + 2.5);
+    y += 8;
+  });
+  y += 2;
+
+  doc.setFillColor(26, 92, 58);
+  doc.roundedRect(margin - 2, y - 5, colRight - margin + 4, 12, 2, 2, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(9);
+  doc.setFont('helvetica', 'normal');
+  doc.text('TOTAL PEMBAYARAN', margin + 1, y + 2);
+  const totalEl = document.querySelector('#strukBody .struk-total-row span:last-child');
+  const totalText = totalEl ? totalEl.textContent.trim() : '';
+  doc.setFontSize(11);
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(201, 162, 39);
+  doc.text(totalText, colRight - 1, y + 2, { align: 'right' });
+  y += 18;
+
+  const catatanEl = document.querySelector('#strukBody [style*="border-radius:7px"]');
+  if (catatanEl) {
+    const catatanTeks = catatanEl.textContent.trim();
+    const isLunas = catatanTeks.includes('LUNAS');
+    doc.setFillColor(isLunas ? 232 : 255, isLunas ? 245 : 248, isLunas ? 239 : 225);
+    doc.roundedRect(margin - 2, y - 4, colRight - margin + 4, 10, 2, 2, 'F');
+    doc.setTextColor(isLunas ? 26 : 183, isLunas ? 92 : 121, isLunas ? 58 : 31);
+    doc.setFontSize(8.5);
+    doc.setFont('helvetica', 'bold');
+    doc.text(catatanTeks, W / 2, y + 2.5, { align: 'center' });
+    y += 14;
+  }
+
+  doc.setDrawColor(212, 201, 168);
+  doc.setLineWidth(0.3);
+  doc.setLineDash([2, 1.5]);
+  doc.line(margin, y, colRight, y);
+  doc.setLineDash([]);
+  y += 6;
+  doc.setTextColor(120, 120, 120);
+  doc.setFontSize(7.5);
+  doc.setFont('helvetica', 'normal');
+  doc.text('Terima kasih · Barakallah fii umrik', W / 2, y, { align: 'center' });
+  y += 4.5;
+  doc.text('Pondok Pesantren Bahrul Maghfiroh Lajuk', W / 2, y, { align: 'center' });
+
+  const safeName = s.nama.replace(/[^a-z0-9]/gi, '_');
+  const dateNow = new Date().toLocaleDateString('id-ID').replace(/\//g, '-');
+  doc.save(`Struk_${safeName}_${dateNow}.pdf`);
+  showToast('✅ PDF berhasil diunduh');
+}
+
+// ============================================================
+// TAMBAH & HAPUS SANTRI
+// ============================================================
+function openAddSantri() {
+  if (!window._isBendahara) { showToast('🔒 Hanya bendahara yang bisa menambah santri'); return; }
+  document.getElementById('addNama').value = '';
+  document.getElementById('addKamar').value = '';
+  document.getElementById('addAsal').value = '';
+  document.getElementById('addSantriModal').classList.add('open');
+  setTimeout(() => document.getElementById('addNama').focus(), 100);
+}
+
+function closeAddSantri() {
+  document.getElementById('addSantriModal').classList.remove('open');
+}
+
+async function saveSantri() {
+  if (!window._isBendahara) return;
+  const nama = document.getElementById('addNama').value.trim();
+  if (!nama) { showToast('❗ Nama tidak boleh kosong'); return; }
+  const kamar = document.getElementById('addKamar').value.trim();
+  const asal = document.getElementById('addAsal').value.trim();
+  const newSantri = { id: uid(), nama, kamar, asal, isSaudara: false, tunggakan: [], riwayat: [] };
+  await window._saveSantriToCloud(newSantri);
+  closeAddSantri();
+  showToast(`✅ Santri "${nama}" berhasil ditambahkan`);
+}
+
+async function hapusSantri(id) {
+  if (!window._isBendahara) return;
+  const s = window._santriData.find(x => x.id === id);
+  if (!s) return;
+  if (!confirm(`Hapus data santri "${s.nama}"? Semua riwayat akan hilang.`)) return;
+  await window._deleteSantriFromCloud(id);
+  selectedId = null;
+  document.getElementById('detailBody').innerHTML = `
+    <div class="empty-state"><div class="icon">📌</div><div>Pilih santri dari daftar untuk melihat detail</div></div>`;
+  showToast('Santri dihapus');
+}
+
+// ============================================================
+// IMPORT MODAL
+// ============================================================
+function showImportModal() {
+  if (!window._isBendahara) return;
+  const raw = localStorage.getItem('bml_santri_v2');
+  if (!raw) {
+    showToast('Tidak ada data lama di browser ini');
+    return;
+  }
+  const local = JSON.parse(raw);
+  const count = local.santri?.length || 0;
+  if (!count) { showToast('Data localStorage kosong'); return; }
+  if (confirm(`Ditemukan ${count} santri di data lama (localStorage). Impor semua ke cloud?`)) {
+    window._importFromLocalStorage?.();
+  }
+}
+
+// ============================================================
+// DASHBOARD
+// ============================================================
+function renderDashboard() {
+  const data = window._santriData || [];
+  const container = document.getElementById('dashboardContent');
+  if (!container) return;
+
+  // Hitung statistik
+  let totalPemasukan = 0;
+  let totalTunggakanGlobal = 0;
+  let santriTunggakan = 0;
+  let santriLunas = 0;
+  const semuaRiwayat = [];
+  const tunggakanPerKategori = {};
+
+  data.forEach(s => {
+    const tung = getTotalTunggakan(s);
+    totalTunggakanGlobal += tung;
+    if (tung > 0) santriTunggakan++;
+    else santriLunas++;
+
+    (s.riwayat || []).forEach(r => {
+      totalPemasukan += r.total || 0;
+      semuaRiwayat.push({ santri: s.nama, kamar: s.kamar, ...r });
+    });
+
+    (s.tunggakan || []).forEach(t => {
+      if (!tunggakanPerKategori[t.jenis]) tunggakanPerKategori[t.jenis] = 0;
+      tunggakanPerKategori[t.jenis] += t.jumlah || 0;
+    });
+  });
+
+  // 10 transaksi terbaru
+  semuaRiwayat.sort((a, b) => new Date(b.tanggal) - new Date(a.tanggal));
+  const transaksiTerbaru = semuaRiwayat.slice(0, 10);
+
+  // Santri dengan tunggakan terbesar
+  const santriDgTunggakan = data
+    .filter(s => getTotalTunggakan(s) > 0)
+    .map(s => ({ ...s, totalTg: getTotalTunggakan(s) }))
+    .sort((a, b) => b.totalTg - a.totalTg)
+    .slice(0, 8);
+
+  container.innerHTML = `
+    <!-- STAT CARDS -->
+    <div class="dashboard-grid">
+      <div class="stat-card">
+        <div class="stat-icon">👤</div>
+        <div class="stat-value">${data.length}</div>
+        <div class="stat-label">Total Santri</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon">💰</div>
+        <div class="stat-value" style="font-size:1.2rem">${formatRp(totalPemasukan)}</div>
+        <div class="stat-label">Total Pemasukan</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon">✅</div>
+        <div class="stat-value" style="color:var(--hijau)">${santriLunas}</div>
+        <div class="stat-label">Santri Lunas</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon">⚠️</div>
+        <div class="stat-value" style="color:var(--merah)">${santriTunggakan}</div>
+        <div class="stat-label">Santri Ada Tunggakan</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon">📌</div>
+        <div class="stat-value" style="color:var(--merah);font-size:1.1rem">${formatRp(totalTunggakanGlobal)}</div>
+        <div class="stat-label">Total Tunggakan Belum Bayar</div>
+      </div>
+    </div>
+
+    <!-- TRANSAKSI TERBARU -->
+    <div class="dashboard-section">
+      <div class="dashboard-section-head">📜 10 Transaksi Terbaru</div>
+      ${transaksiTerbaru.length === 0
+        ? '<div class="empty-state" style="padding:24px"><div class="icon">💸</div><div>Belum ada transaksi</div></div>'
+        : `<div style="overflow-x:auto">
+          <table class="dashboard-table">
+            <thead>
+              <tr>
+                <th>Santri</th>
+                <th>Kamar</th>
+                <th>Tanggal</th>
+                <th>Item</th>
+                <th style="text-align:right">Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${transaksiTerbaru.map(r => `
+                <tr>
+                  <td style="font-weight:600">${r.santri}</td>
+                  <td style="color:var(--teks-sub)">${r.kamar || '-'}</td>
+                  <td style="color:var(--teks-sub);font-size:0.78rem">${r.tanggal}</td>
+                  <td style="color:var(--teks-sub)">${r.items?.map(i=>i.nama).join(', ') || '-'}</td>
+                  <td style="text-align:right;font-weight:700;color:var(--hijau)">${formatRp(r.total)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>`
+      }
+    </div>
+
+    <!-- SANTRI DENGAN TUNGGAKAN -->
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px">
+
+      <div class="dashboard-section">
+        <div class="dashboard-section-head">🚨 Santri Belum Lunas (Terbesar)</div>
+        ${santriDgTunggakan.length === 0
+          ? '<div class="empty-state" style="padding:24px"><div class="icon">🎉</div><div>Semua santri lunas!</div></div>'
+          : `<table class="dashboard-table">
+            <thead>
+              <tr><th>Santri</th><th>Kamar</th><th style="text-align:right">Tunggakan</th></tr>
+            </thead>
+            <tbody>
+              ${santriDgTunggakan.map(s => `
+                <tr onclick="goToSantri('${s.id}')" style="cursor:pointer">
+                  <td style="font-weight:600;color:var(--merah)">${s.nama}</td>
+                  <td style="color:var(--teks-sub)">${s.kamar || '-'}</td>
+                  <td style="text-align:right;font-weight:700;color:var(--merah)">${formatRp(s.totalTg)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>`
+        }
+      </div>
+
+      <div class="dashboard-section">
+        <div class="dashboard-section-head">📊 Tunggakan per Kategori</div>
+        ${Object.keys(tunggakanPerKategori).length === 0
+          ? '<div class="empty-state" style="padding:24px"><div class="icon">✅</div><div>Tidak ada tunggakan</div></div>'
+          : `<table class="dashboard-table">
+            <thead>
+              <tr><th>Kategori</th><th style="text-align:right">Total</th></tr>
+            </thead>
+            <tbody>
+              ${Object.entries(tunggakanPerKategori)
+                  .sort((a,b) => b[1]-a[1])
+                  .map(([k,v]) => `
+                <tr>
+                  <td style="font-weight:600">${k}</td>
+                  <td style="text-align:right;font-weight:700;color:var(--merah)">${formatRp(v)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>`
+        }
+      </div>
+
+    </div>
+  `;
+}
+
+function goToSantri(id) {
+  switchPage('page-kasir', document.querySelector('.nav-btn'));
+  setTimeout(() => selectSantri(id), 100);
+}
+
+// ============================================================
+// KEYBOARD
+// ============================================================
+document.getElementById('addSantriModal').addEventListener('keydown', e => {
+  if (e.key === 'Escape') closeAddSantri();
+  if (e.key === 'Enter') saveSantri();
+});
+document.getElementById('strukOverlay').addEventListener('click', e => {
+  if (e.target === document.getElementById('strukOverlay')) closeStruk();
+});
+
+// Cek konfigurasi Firebase
+setTimeout(() => {
+  const scripts = document.querySelectorAll('script[type="module"]');
+  let isConfigured = false;
+  scripts.forEach(s => {
+    if (!s.textContent.includes('GANTI_API_KEY_MU')) isConfigured = true;
+  });
+  if (!isConfigured) {
+    document.getElementById('setupBanner').style.display = 'block';
+    // Tampilkan data demo agar tampilan tidak kosong
+    window._santriData = [
+      { id:'demo1', nama:'Ahmad Fauzi (CONTOH)', kamar:'Kamar 1', asal:'Malang', isSaudara:false, tunggakan:[{jenis:'Paguyuban',jumlah:200000,tanggal:'Senin, 2 Juni 2025'}], riwayat:[{tanggal:'Senin, 2 Juni 2025 08:00',items:[{nama:'Paguyuban',nominal:100000}],total:100000}] },
+      { id:'demo2', nama:'Rizky Ramadhan (CONTOH)', kamar:'Kamar 2', asal:'Surabaya', isSaudara:false, tunggakan:[], riwayat:[] },
+    ];
+    renderSantriList();
+    renderDashboard();
+    showToast('⚙️ Firebase belum dikonfigurasi — tampil mode demo');
+  }
+}, 3000);
+</script>
+</body>
+</html>
