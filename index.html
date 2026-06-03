@@ -1194,6 +1194,30 @@ function renderDetail(s) {
             <input type="number" id="inp-pangkal" placeholder="Masukkan nominal" oninput="updateTotal()" min="0" ${!isBendahara?'disabled':''}>
           </div>
         </div>
+        <div class="bayar-card" id="card-kitab-malam">
+          <label>
+            <input type="checkbox" id="cb-kitab-malam" ${!isBendahara?'disabled':''} onchange="toggleCard(this,'card-kitab-malam');updateTotal()">
+            <div>
+              <div class="bayar-card-title">🌙 Kitab Madin Malam</div>
+              <div class="bayar-card-nominal">Nominal bebas</div>
+            </div>
+          </label>
+          <div class="bayar-card-input">
+            <input type="number" id="inp-kitab-malam" placeholder="Masukkan nominal" oninput="updateTotal()" min="0" ${!isBendahara?'disabled':''}>
+          </div>
+        </div>
+        <div class="bayar-card" id="card-almari">
+          <label>
+            <input type="checkbox" id="cb-almari" ${!isBendahara?'disabled':''} onchange="toggleCard(this,'card-almari');updateTotal()">
+            <div>
+              <div class="bayar-card-title">🪟 Tanggungan Almari</div>
+              <div class="bayar-card-nominal">Nominal bebas</div>
+            </div>
+          </label>
+          <div class="bayar-card-input">
+            <input type="number" id="inp-almari" placeholder="Masukkan nominal" oninput="updateTotal()" min="0" ${!isBendahara?'disabled':''}>
+          </div>
+        </div>
       </div>
 
       <div class="rincian-list" id="rincianList" style="display:none">
@@ -1471,6 +1495,8 @@ const ITEMS = [
   { id: 'haflah', nama: 'Haflah Madin' },
   { id: 'kitab', nama: 'Kitab Madin' },
   { id: 'pangkal', nama: 'Pangkal Madin' },
+  { id: 'kitab-malam', nama: 'Kitab Madin Malam' },
+  { id: 'almari', nama: 'Tanggungan Almari' },
 ];
 
 function toggleCard(cb, cardId) {
